@@ -1,0 +1,220 @@
+# =============================================================================
+# servclient 服务配置模板：一个文件对应一个服务
+# =============================================================================
+# 用法：复制为 <服务名>.toml 放到配置目录，config.LoadDir / LoadAndRegister 会加载目录下全部 *.toml。
+# 规则：
+#   - 未写的配置项使用默认值（下面注释里的「默认」）；只写需要改的即可。
+#   - 时长写成字符串："500ms" / "3s" / "1m" / "24h"；负数表示关闭（如 warmup = "-1s"）。
+#   - 写错的配置项（拼写错误等）加载时会报错并指出键名。
+#   - 开启 config.Options{ExpandEnv: true} 时，"${VAR}" 会替换为环境变量（未设置的变量报错）。
+#   - 函数类能力（失败判定、重试判定、拦截器、握手回调、自定义限流 / 均衡 / 编解码 / 降级回调）：
+#     先在代码中注册到 config.Registry（如 reg.FailureIf("biz-status", fn)），再在这里按名字引用；
+#     引用了未注册的名字，加载时报错并列出可用名字。
+
+name   = "user-svc"            # 服务名，调用时用它指定服务；默认取文件名（不含 .toml）；同一目录内不能重复
+scheme = "http"                # 访问实例的协议：http / https，默认 http；ws 默认据此推导 ws / wss
+# protocols = ["http", "ws"]   # 启用哪些协议：http（含 SSE / 流式）、ws；
+                               # 不写时：有 [ws] 段则启用 ws；没有 [ws] 段或有 [http] 段则启用 http
+
+# -----------------------------------------------------------------------------
+# 实例：至少一个；可写多个 [[instances]]
+# -----------------------------------------------------------------------------
+[[instances]]
+addr   = "10.0.0.1:8080"       # 实例地址 host:port（必填）；https 时建议写域名以便证书校验
+weight = 100                   # 权重，影响 P2C / 加权轮询 / 加权随机的分配比例，默认 100；0 等于摘除
+tags   = { idc = "bj" }        # 实例标签，可任意定义；用于按标签摘除（DisableByTag）和 prefer_other_tag
+
+[[instances]]
+addr = "10.0.0.2:8080"         # 第二个实例（未写 weight 即 100）
+tags = { idc = "gz" }          # 不同机房的标签，配合 prefer_other_tag 实现重试换机房
+
+# -----------------------------------------------------------------------------
+# 负载均衡
+# -----------------------------------------------------------------------------
+[balancer]
+type             = "p2c"       # 算法：p2c（默认，延迟 × 在途 / 权重，自动避开慢实例）/ round_robin（轮询，忽略权重）/
+                               #       weighted_round_robin（平滑加权轮询）/ weighted_random（加权随机）/ Registry 中注册的名字
+prefer_other_tag = "idc"       # 可选：重试时优先选择该标签值与已试实例都不同的实例（如换机房），不写则只避开已试实例
+
+# -----------------------------------------------------------------------------
+# 限流（全部是当前进程内的计数；对 WebSocket：并发即「并发会话数」，QPS 即「建连速率」）
+# -----------------------------------------------------------------------------
+[rate_limit]
+qps                      = 2000            # 服务级每秒请求数上限（令牌桶），超出立即返回 ErrRateLimited，不排队；默认 0 不限
+# burst 与 qps 构成令牌桶：令牌按 qps 匀速补充，桶最多存 burst 个，每个请求消耗 1 个，没有令牌立即拒绝。
+#   - 空闲后最多瞬间放行 burst 个（桶里攒满的令牌）；
+#   - 任意 1 秒最多放行 qps + burst 个；长期平均不超过 qps。
+#   建议 burst ≈ qps × 下游可承受的突发时长（默认 qps/10，约 100ms 的突发量）。
+burst                    = 200             # 令牌桶容量，即允许的瞬时突发请求数；默认 max(1, qps/10)
+max_concurrency          = 500             # 服务级同时在途的请求数上限，超出返回 ErrConcurrencyLimited；默认 0 不限
+instance_max_concurrency = 100             # 单个实例同时在途的请求数上限，满了自动换实例重试；默认 0 不限
+# limiters               = ["global-quota"] # Registry 注册的自定义限流（如接入 Redis 全局限流），按顺序执行，在 keyed 之后
+
+# 自适应并发限流（参考 brpc）：根据延迟变化自动调整并发上限；整段出现即启用，并忽略 max_concurrency
+# [rate_limit.adaptive]
+# initial_limit      = 40      # 初始并发上限，默认 40
+# min_limit          = 10      # 并发上限的下限（延迟恶化时最多收缩到这里），默认 10
+# max_limit          = 2000    # 并发上限的上限，默认 2000
+# alpha              = 0.3     # 可接受的延迟上涨比例（相对空载延迟），越大越激进，默认 0.3
+# sample_window      = "1s"    # 采样窗口，每个窗口结束重新计算一次上限，默认 1s
+# min_samples        = 50      # 窗口内至少多少个请求才计算（流量太小的窗口丢弃），默认 50
+# remeasure_interval = "30s"   # 每隔多久主动压低上限、重新测量空载延迟，默认 30s
+
+# 按 key 分桶限流：每个 key 一个独立的令牌桶（如每个租户 / 用户 / 接口各自限速）；可写多个 [[rate_limit.keyed]]
+[[rate_limit.keyed]]
+key       = "limit_key"        # 分桶依据：limit_key（默认，取 Request.LimitKey / DialRequest.LimitKey）/ path / method / header:<名称>（如 header:X-User）；
+                               # key 为空的请求不限流
+qps       = 100                # 每个 key 每秒请求数上限（必填，> 0）
+burst     = 20                 # 每个 key 的令牌桶容量，默认 max(1, qps/10)；
+                               # 与上面的服务级相同：该 key 空闲后最多瞬间放行 burst 个，任意 1 秒最多 qps + burst 个
+max_keys  = 10000              # 最多同时跟踪的 key 数，超出时优先淘汰长时间没有请求的 key，默认 10000
+overrides = { vip = { qps = 1000, burst = 100 } }  # 特定 key 单独设置速率（如 VIP 租户），其余 key 用上面的 qps / burst
+
+# -----------------------------------------------------------------------------
+# 实例熔断（默认开启）：把单个坏实例临时踢出负载均衡
+# 失败 = 连接失败、超时、HTTP 状态码按 failure_status_* 判定、failure_rules / failure_if 判定；4xx 默认不算
+# -----------------------------------------------------------------------------
+[instance_breaker]
+disabled             = false   # true：初始关闭实例熔断（运行时可用 SetFeature 打开），默认 false
+consecutive_failures = 5       # 连续失败 N 次立即隔离，默认 5；负数关闭这一条件
+short_window         = 50      # 短窗口大小（约最近 N 个请求的指数加权错误率），用于发现突发故障，默认 50；负数关闭
+short_err_rate       = 0.5     # 短窗口错误率达到该值则隔离，默认 0.5
+long_window          = 500     # 长窗口大小，用于发现慢性问题，默认 500；负数关闭
+long_err_rate        = 0.2     # 长窗口错误率达到该值则隔离，默认 0.2
+min_isolation        = "500ms" # 首次隔离时长；恢复后很快又被隔离则翻倍，默认 500ms
+max_isolation        = "30s"   # 隔离时长上限，默认 30s
+
+# -----------------------------------------------------------------------------
+# 服务熔断（默认关闭；整段出现即启用）：整个服务都不行时快速失败，请求不再发往下游
+# -----------------------------------------------------------------------------
+[service_breaker]
+window              = "10s"    # 统计窗口：只看最近这段时间内的请求，默认 10s
+buckets             = 10       # 统计窗口划分的桶数，越多越平滑，默认 10
+min_requests        = 20       # 窗口内至少多少个请求才判断（避免样本太少误判），默认 20
+err_rate            = 0.5      # 窗口内错误率达到该值则熔断打开，默认 0.5
+open_duration       = "5s"     # 熔断打开后持续多久，期间请求直接返回 ErrServiceBreakerOpen（或走降级），默认 5s
+half_open_requests  = 3        # 打开期结束后放行的探测请求数，全部成功才恢复，任一失败重新打开，默认 3
+# slow_call_threshold = "800ms" # 可选：耗时超过该值的成功请求也计为失败（慢调用熔断），默认不启用
+
+# -----------------------------------------------------------------------------
+# 治理保护：防止治理本身导致服务整体不可用
+# -----------------------------------------------------------------------------
+[protection]
+max_off_ratio       = 0.5      # 人工摘除 + 熔断隔离的实例占比上限，超过时拒绝新的人工摘除（Force 可绕过），默认 0.5；负数不限制
+panic_threshold     = 0.3      # 健康实例占比低于该值时进入 panic 模式：忽略熔断隔离继续分发流量（仍尊重人工摘除），默认 0.3；负数关闭
+warmup              = "60s"    # 实例恢复（熔断恢复、人工恢复）后的慢启动时长：流量从 10% 线性升到 100%，默认 60s；负数关闭
+default_disable_ttl = "24h"    # 人工摘除未指定 TTL 时的自动恢复时间，默认 24h；负数表示永不自动恢复
+
+# -----------------------------------------------------------------------------
+# 重试预算（服务内所有协议共享）：防止下游故障时重试放大流量
+# -----------------------------------------------------------------------------
+[retry_budget]
+ratio = 0.1                    # 重试量最多占正常请求量的比例（每个请求存入 ratio 个令牌，每次重试 / backup / 重连消耗 1 个），默认 0.1；负数不限制
+burst = 20                     # 令牌上限（也是初始值），允许短时间内集中重试的次数，默认 20
+
+# =============================================================================
+# HTTP（含 SSE / 流式响应 / 流式上传）
+# =============================================================================
+[http]
+# timeout：一次调用的总超时，从发起到拿到最终结果，包含所有重试、退避等待和 backup request。
+#          默认 3s。到期后不再重试，返回超时错误（govern.IsTimeout 为 true）。
+#          单个请求可用 Request.Timeout 覆盖（> 0 覆盖，< 0 不限制，适合 TTS 等长请求）。
+timeout              = "3s"      # 总超时（含所有重试），见上方说明
+# attempt_timeout：单次尝试（发给某一个实例的一次请求）的超时，默认等于 timeout，且不能超过 timeout。
+#          某次尝试超时后会换实例重试（前提：还有重试次数、重试预算和剩余的总超时）。
+#          例如 timeout = "3s"、attempt_timeout = "1s"：每个实例最多等 1s，总共最多 3s。
+#          流式请求（Request.Stream）中表示「等待响应头」的超时（首包超时），不限制读流时长。
+#          单个请求可用 Request.AttemptTimeout 覆盖。
+attempt_timeout      = "1s"      # 单次尝试超时（每个实例），见上方说明
+codec                = "json"    # Invoke / Call 使用的编解码：json（默认）/ xml / form / raw / Registry 中注册的名字（如 protobuf）
+max_response_bytes   = 33554432  # 非流式响应体大小上限（字节），超出报错，默认 32MB；流式响应不受限制
+failure_status_min   = 500       # 状态码 >= 该值计入熔断（算失败），默认 500
+failure_status_codes = [429]     # 额外计入熔断的状态码（如 429 限流），默认无
+header = { X-App = "demo" }      # 每个请求都带上的默认请求头；请求级 Header 中的同名头会覆盖它
+# failure_if           = "biz-status"      # Registry 注册的失败判定函数（failure_rules 都未命中时调用）
+# interceptors         = ["trace", "auth"] # Registry 注册的调用级拦截器：每个逻辑请求执行一次，按顺序（适合日志、追踪、注入 token）
+# attempt_interceptors = ["sign"]          # Registry 注册的尝试级拦截器：每次实际发送都执行，含重试与 backup（适合按次签名）
+
+# 声明式失败判定（无需代码）：命中即计入熔断；可写多条，按顺序匹配，第一条命中的生效；
+# 只作用于收到 HTTP 响应的情况（网络错误、超时仍按内置规则）
+# [[http.failure_rules]]
+# json_field    = "status"          # 响应体 JSON 字段，点号分隔，支持数组下标（如 "data.code"、"items.0.id"）
+# equals        = ["error", "fail"] # 配合 json_field：字段值（数字 / 布尔转为字符串）等于其一即满足；不写表示字段存在即满足
+# status        = [200]             # 限定状态码在其中才满足；不写表示任意状态码
+# body_contains = "busy"            # 响应体包含该字符串才满足
+# header        = "X-Error"         # 响应头存在才满足
+# header_equals = ["1"]             # 配合 header：响应头值等于其一才满足
+# decision      = "yes"             # 命中后的判定：yes 算失败（默认）；no 不算失败（如维护期的 503）
+
+[http.retry]
+max_attempts         = 2                 # 总尝试次数（含首次），默认 2；1 表示不重试；每次重试会换一个没试过的实例
+retry_on_status      = [502, 503, 504]   # 返回这些状态码时重试，默认 [502, 503, 504]；写 [] 表示状态码都不重试（连接失败、超时仍会重试）
+retry_non_idempotent = false             # 是否允许非幂等方法（POST、PATCH）重试，默认 false；单个请求可用 Request.Idempotent 放开
+backoff              = "10ms"            # 重试前的等待时间初始值，之后按指数增长并带随机抖动，默认 10ms
+max_backoff          = "200ms"           # 重试等待时间上限，默认 200ms
+# backup_delay        = "100ms"          # 对冲请求：首个请求超过该时间未返回，就向另一个实例再发一次，谁先返回用谁；默认不启用（流式请求不对冲）
+# respect_retry_after = "2s"             # 遵守下游的 Retry-After 响应头决定等待时间，值为最长等待；与 backoff_func 二选一
+# backoff_func        = "my-backoff"     # Registry 注册的退避函数；与 respect_retry_after 二选一
+# retry_if            = "biz-busy"       # Registry 注册的重试判定函数（retry.rules 都未命中时调用）
+
+# 声明式重试判定（无需代码）：如 {"code":1001}（引擎繁忙）时换实例重试；条件字段与 failure_rules 相同
+# [[http.retry.rules]]
+# json_field = "code"              # 响应体 JSON 字段
+# equals     = ["1001"]            # 字段值等于其一即满足
+# decision   = "yes"               # 命中后的判定：yes 重试（默认）；no 不重试（可压制内置的 502/503/504 重试）
+
+[http.degrade]
+triggers         = ["default"]   # 自动降级的触发条件：default（默认：rate_limited + breaker_open + no_instance + timeout + error）/
+                                 # all（default + failure_status）/ 或任意组合：rate_limited / breaker_open / no_instance / timeout / error / failure_status
+stale_cache_ttl  = "1m"          # 缓存兜底：降级时返回该时间内最近一次成功的响应（仅 GET / HEAD）；不写或 0 表示不缓存
+stale_cache_size = 1024          # 缓存最多保存的响应条数，默认 1024
+# skip_paths       = ["/pay"]          # 这些路径前缀的请求永不降级（如支付接口），优先于 only_paths
+# only_paths       = ["/list"]         # 只有这些路径前缀的请求才降级，其余直接返回原始错误
+# degrade_if       = "my-degrade"      # Registry 注册的降级判定函数（skip_paths / only_paths 之后调用）
+# fallback         = "my-fallback"     # Registry 注册的降级回调，配置后优先于缓存和 static；与 fallback_service 二选一
+# fallback_service = "user-svc-backup" # 降级时把同一请求（同路径、同请求体）转发到另一个 HTTP 服务；与 fallback 二选一，不能指向自己或形成循环
+
+# 固定兜底响应：没有 fallback、缓存未命中时返回；Body 格式应与正常响应一致，以便调用方正常解析
+[http.degrade.static]
+status = 200                                    # 状态码，默认 200
+body   = '{"status":"ok","data":[]}'            # 响应体
+header = { Content-Type = "application/json" }  # 响应头
+
+# =============================================================================
+# WebSocket（治理粒度是会话：一个会话从建连到关闭）
+# =============================================================================
+# [ws]
+# scheme              = "ws"             # ws / wss，默认按顶层 scheme 推导（https → wss，其它 → ws）
+# path                = "/v1/stream"     # 握手路径（可含查询串），单个会话可用 DialRequest.Path 覆盖
+# header              = { X-App = "demo" } # 每次握手都带上的请求头
+# subprotocols        = []               # 握手时协商的子协议列表，默认不协商
+# failure_close_codes = [1011, 1013, 1014] # 对端以这些关闭码关闭时计入实例熔断，默认 [1011, 1013, 1014]；
+#                                          # 网络错误、心跳 / 空闲 / 首包 / 写超时始终计入
+# before_dial         = ["sign"]         # Registry 注册的握手前回调（签名、鉴权）：每次握手、重试、重连都执行，按顺序
+# fallback            = "my-ws-fallback" # Registry 注册的 ws 降级回调：建连失败（限流、熔断、无实例、握手失败）时调用
+# fallback_service    = "asr-backup"     # 建连失败时改连另一个 ws 服务（同样的会话参数）；与 fallback 二选一
+#
+# [ws.dial]                              # 建连
+# handshake_timeout = "3s"               # 单次握手超时，默认 3s
+# max_attempts      = 2                  # 建连总尝试次数（含首次，每次换实例），默认 2；1 表示不重试
+# backoff           = "50ms"             # 建连重试前的等待初始值，指数增长并带抖动，默认 50ms
+# max_backoff       = "1s"               # 建连重试等待上限，默认 1s
+# retry_on_status   = [429, 502, 503, 504] # 握手返回这些 HTTP 状态码时换实例重试，默认 [429, 502, 503, 504]；
+#                                          # 网络错误与握手超时始终重试；4xx（鉴权、参数）不重试也不计入熔断
+#
+# [ws.read]                              # 读取
+# idle_timeout          = "30s"          # 两条消息之间的最大间隔，超过则判定连接卡死（ErrIdleTimeout），默认 0 不限制
+# first_message_timeout = "5s"           # 建连后多久必须收到第一条消息（ErrFirstMessageTimeout），默认 0 不限制
+# max_message_size      = 1048576        # 单条消息大小上限（字节），超出报错，默认 1MB
+#
+# [ws.write]                             # 发送
+# timeout = "5s"                         # 单条消息写超时（发不出去时阻塞等待，超时报错，相当于背压），默认 5s
+#
+# [ws.keepalive]                         # 心跳（依赖调用方持续调用 Read）
+# interval = "15s"                       # 发送 ping 的间隔，默认 15s；负数关闭心跳
+# timeout  = "5s"                        # 等待 pong 的超时，超时判定连接已失效（ErrPingTimeout）并计入熔断，默认 5s
+#
+# [ws.session]                           # 会话
+# max_duration   = "10m"                 # 会话最长时长，到期正常关闭（ErrMaxDuration），默认 0 不限制
+# close_timeout  = "3s"                  # 关闭握手等待对端确认的超时，超时直接断开，默认 3s
+# max_reconnects = 3                     # 设置了 OnReconnect 时，会话中途异常断开最多自动重连的次数，默认 3

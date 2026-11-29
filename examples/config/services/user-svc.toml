@@ -1,0 +1,12 @@
+# HTTP 服务：只写需要的配置，其余使用默认值
+[[instances]]
+addr = "${USER_SVC_HOST}:8080"   # 开启 ExpandEnv 时从环境变量读取
+
+[rate_limit]
+qps = 2000
+
+[http]
+timeout = "1s"
+
+[http.retry]
+max_attempts = 2

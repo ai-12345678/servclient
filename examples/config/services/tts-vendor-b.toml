@@ -1,0 +1,20 @@
+# 同时提供 HTTP（SSE 合成）与 WebSocket（流式合成）的服务，共用同一份治理
+protocols = ["http", "ws"]
+
+[[instances]]
+addr = "10.0.4.1:8080"
+
+[[instances]]
+addr = "10.0.4.2:8080"
+
+[service_breaker]
+min_requests = 50
+
+[http]
+timeout = "30s"
+
+[ws]
+path = "/v1/tts"
+
+[ws.keepalive]
+interval = "10s"

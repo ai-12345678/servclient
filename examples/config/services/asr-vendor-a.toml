@@ -1,0 +1,31 @@
+# WebSocket 服务（ASR）：并发即会话数，QPS 即建连速率
+scheme = "https"
+
+[[instances]]
+addr = "asr-a-1.internal:443"
+tags = { idc = "bj" }
+
+[[instances]]
+addr = "asr-a-2.internal:443"
+tags = { idc = "gz" }
+
+[balancer]
+prefer_other_tag = "idc"
+
+[rate_limit]
+max_concurrency          = 500
+instance_max_concurrency = 100
+
+[[rate_limit.keyed]]
+key = "limit_key"   # 按租户限制建连速率
+qps = 20
+
+[ws]
+path = "/v1/asr"
+
+[ws.read]
+idle_timeout = "30s"
+
+[ws.session]
+max_duration   = "10m"
+max_reconnects = 2
