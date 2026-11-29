@@ -53,7 +53,7 @@ router（在多个供应商之间选择、切换）      ← 跨供应商重试�
 ```
 client.Do(ctx, "svc", req)
  │
- ① 调用级拦截器（Options.Interceptors → ServiceConfig.Interceptors，洋葱模型，可短路）
+ ① 客户端级拦截器 → 服务级拦截器（每次调用各执行一次；洋葱模型，可短路）
  │
  ╔══ 服务层面（Lease：每次调用一个，② 获取 → ⑩ 归还）══════════════════════
  ║
@@ -112,9 +112,18 @@ client.Do(ctx, "svc", req)
 
 ## 逐层说明
 
-**① 调用级拦截器**（入口，不属于治理层面）
-- 包住整个调用，可以修改请求，也可以直接返回响应（短路，比如本地缓存）。
-- 只执行一次，重试不会重复经过。
+**① 客户端级 / 服务级拦截器**（入口，不属于治理层面）
+- 拦截器分三种，按配置位置命名：
+
+  | 叫法 | 配置位置 | 执行次数 | 在链路中的位置 | 适合做什么 |
+  |---|---|---|---|---|
+  | 客户端级 | `httpc.Options.Interceptors`（只能用代码配置） | **每次调用一次** | ①，在服务准入（限流）之前 | 对所有服务都要做的事：日志、指标、链路追踪 |
+  | 服务级 | `ServiceConfig.Interceptors` / TOML `[http] interceptors` | **每次调用一次** | ①，在客户端级之内、服务准入之前 | 只对这个服务做的事：注入 token、设置 `LimitKey`、本地缓存 |
+  | 尝试级 | `ServiceConfig.AttemptInterceptors` / TOML `[http] attempt_interceptors` | 每次发送一次（含重试、backup） | ⑦，选好实例之后、发送之前 | 每次发送都要重做的事：签名、时间戳、重试序号 |
+
+- 客户端级和服务级都是**每次调用只执行一次**，重试不会重复经过；它们包住整个调用（含准入、重试、降级兜底），`next` 返回的是最终结果（可能是兜底响应）。
+- 因为在服务准入之前执行，所以可以在这里设置限流用的 `LimitKey`；尝试级拦截器执行时限流已经做完，设置了也不生效。
+- 可以修改请求，也可以不调用 `next` 直接返回（短路，比如本地缓存）。注意这两级拿到的是调用方传入的原始 `req`，修改会影响调用方手里的对象。
 
 **② 服务准入（手动降级、服务限流、服务熔断）**【服务层面】
 - 按 a → e 的顺序检查，失败立即返回，不占用后面的资源。比如 QPS 被拒，就不会去占并发名额。
@@ -168,7 +177,10 @@ client.Do(ctx, "svc", req)
 - 单个实例的在途请求满了，就视为过载，换下一个实例。
 
 **⑦ 尝试级拦截器**【实例层面】
-- 每次尝试都会执行，作用在请求副本上，所以签名、时间戳这类修改不会在重试之间累积。
+- 每次尝试都会执行（含重试和 backup），作用在请求副本上，所以签名、时间戳这类修改不会在重试之间累积。
+- 执行时实例已经选好，可以用 `httpc.AttemptFromContext(ctx)` 拿到服务名、实例地址和尝试序号。
+- 单次超时从发送开始计算，拦截器在 `next` 之前花的时间不计入单次超时，但计入总超时。
+- `next` 返回时实例熔断已经统计完；在 `next` 之后修改结果，只影响是否重试和返回内容。
 
 **⑧ 发送**【实例层面】
 - 非流式请求读完整个响应体，有大小上限（`MaxResponseBytes`）。
@@ -351,7 +363,7 @@ client.Do(ctx, "svc", req)
 
 | 步骤 | 源码位置 |
 |---|---|
-| ① 调用级拦截器 | `httpc/interceptor.go`：`chainInterceptors` |
+| ① 客户端级 / 服务级拦截器 | `httpc/interceptor.go`：`chainInterceptors`；`httpc/client.go`：注册时组装（客户端级在外层） |
 | ② 服务准入 | `govern/lease.go`：`Service.Acquire` → `admit` |
 | ③④ 超时、重试、backup | `httpc/client.go`：`service.do`、`timeouts`、`invoke`、`backoffFor`；`httpc/retry.go`：`wantRetry` |
 | ⑤ 选实例 | `govern/lease.go`：`Lease.Pick` → `Service.pick`；`govern/cluster.go`：`rebuild`（可用快照、panic 模式） |
