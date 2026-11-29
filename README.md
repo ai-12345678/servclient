@@ -23,15 +23,25 @@
 
 ```
 Do()
- └ 调用级拦截器
+ └ 客户端级拦截器 → 服务级拦截器（每次调用各执行一次）
    └ 手动降级开关 ─────────────────── 强制走兜底链
      └ 服务级 QPS → 自定义限流 → 并发 ─┐
        └ 服务级熔断 ──────────────────┤ 失败 → 命中触发条件？→ Fallback / StaleCache / Static
          └ 重试 / backup（总超时、退避、重试预算）
            └ 选实例（可用快照：剔除人工摘除、熔断隔离；panic 模式兜底）
-             └ 实例并发上限 → 尝试级拦截器 → 发送（单次超时）→ 回写实例熔断器 / EWMA 延迟
+             └ 实例并发上限 → 尝试级拦截器（每次发送一次）→ 发送（单次超时）→ 回写实例熔断器 / EWMA 延迟
  └ 结束：Complete / Done / Cancel 上报服务熔断与自适应限流，归还名额
 ```
+
+拦截器分三种，按配置位置命名：
+
+| 叫法 | 配置位置 | 执行次数 | 典型用途 |
+|---|---|---|---|
+| 客户端级 | `httpc.Options.Interceptors`（对该 client 上的所有服务生效） | 每次调用一次，在限流之前 | 日志、指标、链路追踪 |
+| 服务级 | `ServiceConfig.Interceptors` / TOML `[http] interceptors` | 每次调用一次，在限流之前 | 注入 token、设置 `LimitKey`、本地缓存 |
+| 尝试级 | `ServiceConfig.AttemptInterceptors` / TOML `[http] attempt_interceptors` | 每次发送一次（含重试、backup） | 签名、时间戳、重试序号 |
+
+客户端级和服务级都是**每次调用只执行一次**（客户端级在外层），重试不会重复经过；尝试级在选好实例之后、每次发送之前执行。
 
 每一层的细节（拒绝时返回什么、哪些计入熔断、流式资源如何释放等）见 [docs/call-chain.md](docs/call-chain.md)。
 
@@ -248,7 +258,7 @@ func (q *QueryReq) Encode(r *httpc.Request) error {
     return nil
 }
 
-// 统一在调用级拦截器中设置（拦截器在限流之前执行）
+// 统一在服务级拦截器中设置（每次调用执行一次，在限流之前；尝试级拦截器执行时限流已做完，不能用）
 func setTenant(ctx context.Context, r *httpc.Request, next httpc.Invoker) (*httpc.Response, error) {
     r.LimitKey = tenantFromCtx(ctx)
     return next(ctx, r)
@@ -315,7 +325,7 @@ before_dial = ["sign"]
 | `Backoff` | `[http.retry] backoff_func` | 重试退避（与 `respect_retry_after` 二选一） |
 | `DegradeIf` | `[http.degrade] degrade_if` | 降级判定（`skip_paths` / `only_paths` 之后调用） |
 | `Fallback` | `[http.degrade] fallback` | HTTP 降级回调（与 `fallback_service` 二选一） |
-| `Interceptor` | `[http] interceptors` / `attempt_interceptors` | 调用级 / 尝试级拦截器，按顺序执行 |
+| `Interceptor` | `[http] interceptors` / `attempt_interceptors` | 服务级 / 尝试级拦截器，按顺序执行（客户端级只能在代码中配置） |
 | `Codec` | `[http] codec` | 自定义编解码（如 protobuf） |
 | `Limiter` | `[rate_limit] limiters` | 自定义限流（工厂函数；返回同一实例即多服务共享额度） |
 | `Balancer` | `[balancer] type` | 自定义负载均衡（工厂函数，每个服务一个实例） |
