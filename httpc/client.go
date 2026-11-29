@@ -189,6 +189,11 @@ func (c *Client) SetInstanceWeight(service, addr string, weight int) error {
 	return c.gov.SetInstanceWeight(service, addr, weight)
 }
 
+// SetInstances 用新的全量实例列表更新服务（外部注入 / 注册中心推送），见 govern.Governor.SetInstances。
+func (c *Client) SetInstances(service string, instances []InstanceConfig) (UpdateResult, error) {
+	return c.gov.SetInstances(service, instances)
+}
+
 // SetDegrade 手动降级开关。打开后请求不再发往下游，直接走降级兜底。
 func (c *Client) SetDegrade(service string, on bool) error { return c.gov.SetDegrade(service, on) }
 

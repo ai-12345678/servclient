@@ -17,7 +17,7 @@ go mod edit -module <新路径>
 grep -rl 'github.com/ai-12345678/servclient' --include=*.go . | xargs sed -i 's#github.com/ai-12345678/servclient#<新路径>#g'
 ```
 
-**依赖**：`govern`、`httpc`、`router` 只依赖标准库；`ws` 依赖 `github.com/coder/websocket` v1.8.15（因此 go.mod 为 `go 1.23`）；`config` 依赖 `github.com/BurntSushi/toml` v1.6.0；`provider` 依赖 httpc / ws（用于错误分类）。
+**依赖**：`govern`、`httpc`、`router` 只依赖标准库；`ws` 依赖 `github.com/coder/websocket` v1.8.15（因此 go.mod 为 `go 1.23`）；`config` 依赖 `github.com/BurntSushi/toml` v1.6.0；`provider` 依赖 httpc / ws（用于错误分类）；`discovery` 只依赖标准库与 govern。
 
 ---
 
@@ -43,13 +43,14 @@ grep -rl 'github.com/ai-12345678/servclient' --include=*.go . | xargs sed -i 's#
 ```
 
 依赖方向只能自上而下：`router → provider → httpc / ws → govern`。httpc 与 ws 平级、互不依赖；govern 不依赖任何协议包。
+`discovery`（服务发现同步）与 httpc / ws 平级，只依赖 govern：把注册中心的实例列表通过 `Governor.SetInstances` 注入。
 
 ```
 govern/      治理核心
   governor.go     Governor（注册表、人工操作、健康、统计）、Service 句柄、扩展点（RegisterFeature / RegisterStats）
   lease.go        Lease / Endpoint / CallInfo、服务级准入 admit、选实例 pick
   config.go       ServiceConfig 与默认值（实例、负载均衡、限流、熔断、保护、重试预算）
-  cluster.go      实例集合、可用快照、人工摘除、panic 模式
+  cluster.go      实例集合（copy-on-write）、可用快照、人工摘除、panic 模式、动态实例更新（SetInstances / 骤降时保留实例 / 墓碑）
   instance.go     实例状态、有效权重（慢启动 / 排空）、EWMA、单调时钟
   breaker.go      实例级熔断（EMA + 指数隔离）、服务级熔断（三态）
   limiter.go      令牌桶、固定并发、自适应并发、重试预算
@@ -68,6 +69,8 @@ httpc/       HTTP 客户端
   stream.go       流式响应体、SSE 解析    stream_execute.go  ExecuteStream / StreamDecoder
   codec.go        Codec、Invoke / Call   execute.go  Encoder / Decoder / Execute / Degradable
 ws/          WebSocket 客户端：config.go / client.go（建连、重试、降级、统计、事件）/ conn.go（会话）
+discovery/   服务发现：discovery.go（Discovery 接口、Poll / DNS / File / Static、ParseInstances）、
+             syncer.go（Syncer：防抖、SetInstances、Watch 重试、本地快照、状态、事件）
 config/      TOML 配置加载：spec.go（文件结构）、config.go（LoadDir / LoadFile / Parse / Register / LoadAndRegister、fallback_service 解析）、
              registry.go（命名注册表 Registry / Default）、rules.go（声明式规则 failure_rules / retry.rules、路径过滤）
 provider/    provider.go（Provider / ASR / TTS / Base / ServiceHealth）、errors.go（Class / Error / Classify）
@@ -107,6 +110,13 @@ examples/    demo（基础演示）、full（全策略自校验，101 项）、r
 
 **可用快照**（`cluster.rebuild`）：healthy = available + draining；eligible = healthy + isolated（权重 > 0）；healthy < PanicThreshold × eligible → panic，快照取 eligible（仍尊重人工摘除）；nextCheck = 最近的隔离 / TTL / 排空到期；事件在释放锁后发送。
 
+**动态实例**（`Governor.SetInstances(service, list) (UpdateResult, error)`，服务发现 / 代码 / Admin 共用）：
+- 按 addr 增量合并：已有实例保留熔断、人工摘除、统计；推送的权重与上次推送相同时不覆盖人工调权（`cfgWeight`）；新增实例按 Warmup 慢启动（`SkipWarmup` 关闭）。成员表 copy-on-write，选实例无锁。
+- 被移除的实例进入墓碑（`Tombstone` 默认 5m），期间重新出现恢复原状态；被移除实例上的在途调用正常结束。
+- **只保护删除**（`InstanceUpdateConfig`）：新增实例与权重 / 标签变化总是立即生效（滚动 / 蓝绿发布时新实例立即接流量）。推送列表的数量相对基准 `stable`（最近一次正常列表的实例数，不含保留实例）骤降——空列表、低于 `MinInstances`（默认 1，且比基准少）、`< 基准 × (1 - MaxShrinkRatio)`（默认 0.5）——时，消失的实例进入 `retain` 暂时保留，继续参与负载均衡（真正下线的由熔断隔离）。
+- 保留实例**各自计时**：从消失起 `ShrinkConfirm`（默认 60s）后删除，后续推送不重新计时（注册中心持续变化也不会无限保留）；推送恢复到正常规模时立即删除全部保留实例并以该规模为新基准；保留实例全部到期后以当前推送规模为新基准；空列表期间不计时（`AllowEmpty` 放开），之后出现非空列表时才开始计时。人工：`RemoveRetainedInstances`（立即删除）、`KeepRetainedInstances`（不再自动删除，直到下一次正常更新）。
+- `UpdateResult{Added, Removed, Updated, Retained, Reason, RemoveAt}`；`ServiceConfig.DynamicInstances` 允许注册时实例为空；统计含 `InstancesUpdatedAt`、`RetainedInstances`；事件 `instances_updated / instances_retained`。
+
 **人工摘除**：单实例 / 按标签；`ModeHard` 立即、`ModeDrain` 权重线性降到 0（RR 忽略权重）；TTL 默认 24h（负数永不过期）；摘除后「摘除 + 隔离」> MaxOffRatio（默认 0.5）→ `ErrOffRatioExceeded`，`Force` 绕过；恢复后慢启动；只影响新调用。
 
 **熔断**：
@@ -122,7 +132,7 @@ examples/    demo（基础演示）、full（全策略自校验，101 项）、r
 
 **健康**：`Health{Total, Available, PanicMode, BreakerOpen, ManualDegrade}`，`Healthy()` = 有可用实例且未 panic、未熔断、未手动降级。供 provider / router 使用。
 
-**统计 / 事件 / Admin**：`ServiceStats`（请求、成功、失败、限流、熔断拒绝、无实例、熔断状态、并发、panic、开关、实例明细、`Extensions` 中各协议的统计）；事件 `instance_isolated / recovered / disabled / enabled`、`weight_changed`、`panic_mode_on/off`、`breaker_state_change`、`degrade_switch`、`feature_switch`；`AdminHandler()` 提供查询、摘除、权重、降级、开关接口（批量开关全有或全无；错误码 400 / 404 / 409）。
+**统计 / 事件 / Admin**：`ServiceStats`（请求、成功、失败、限流、熔断拒绝、无实例、熔断状态、并发、panic、开关、实例明细、`Extensions` 中各协议的统计）；事件 `instance_isolated / recovered / disabled / enabled`、`weight_changed`、`panic_mode_on/off`、`breaker_state_change`、`degrade_switch`、`feature_switch`、`instances_updated / instances_retained`；`AdminHandler()` 提供查询、摘除、权重、降级、开关、实例列表（`POST /services/{svc}/instances`、`.../instances/retained/remove|keep`）接口（批量开关全有或全无；错误码 400 / 404 / 409）。
 
 ### 3.3 httpc：HTTP 客户端
 
@@ -201,8 +211,19 @@ examples/    demo（基础演示）、full（全策略自校验，101 项）、r
   - `[[http.failure_rules]]` / `[[http.retry.rules]]`：条件 `status`、`json_field`（点号路径，支持数组下标）+ `equals`、`body_contains`、`header` + `header_equals`，全部满足即命中；`decision = yes / no`；按顺序第一条命中生效；只作用于收到 HTTP 响应的情况；规则优先，未命中再调用命名函数，最后内置规则。
   - `[http.degrade] skip_paths` / `only_paths`：路径前缀过滤（skip 优先），再交给 `degrade_if`，最后按 triggers。
   - `fallback_service`（`[http.degrade]` / `[ws]`）：降级到另一个服务（HTTP 复制请求转发，WS 用同样的 DialRequest 建连）；与同处的 `fallback` 互斥；Register 校验目标存在（本批加载或已注册）且协议匹配，检测循环引用，不能指向自己。
+- 服务发现：顶层 `discovery = "名字://target"`（Registry 查找，内置 `dns` 30s / `file` 5s，`Registry.Discovery` 注册其它注册中心），自动设置 `DynamicInstances`，`[[instances]]` 可省略（写了作为初始列表）；`dynamic_instances = true` 只允许空实例（代码 / Admin 注入）；`[instance_update]` 映射 `InstanceUpdateConfig`。注册时需 `Targets.Syncer`（同一 Governor，调用方 `Run`），在注册前统一校验。
 - `Options.Customize(*Service)` 仍可用于在注册前用代码补充 / 覆盖任何配置。
-- `Register(svcs, Targets{HTTP, WS, Governor})`：先整体校验（启用了 http / ws 却没给对应客户端、客户端 Governor 不一致）再注册，避免部分注册；有 HTTP 的服务经 `httpc.Register`，只有 WS 的服务经 `Governor.Register`，再 `ws.Register`。
+- `Register(svcs, Targets{HTTP, WS, Governor, Syncer})`：先整体校验（启用了 http / ws 却没给对应客户端、客户端 Governor 不一致、有 discovery 却没给 Syncer / Syncer 的 Governor 不一致 / 已添加）再注册，最后把有 discovery 的服务加入 Syncer，避免部分注册；有 HTTP 的服务经 `httpc.Register`，只有 WS 的服务经 `Governor.Register`，再 `ws.Register`。
+
+### 3.8 discovery：服务发现
+
+- `Discovery.Watch(ctx, target) (<-chan []govern.InstanceConfig, error)`：首次及每次变化推送**完整**列表；ctx 取消时关闭通道；取不到数据时静默（不要用空列表表示出错）。
+- 内置：`Poll(interval, QueryFunc, onError)`（只有查询接口的注册中心：周期查询，列表变化才推送，出错保持上次结果）、`DNS(interval)` / `DNSWith(resolver, interval)`（target `host:port`，每个 IP 一个实例）、`File(interval)`（JSON：字符串或 `{addr, weight, tags}` 数组，或 `{"instances": [...]}`）、`Static(...)`。
+- `Syncer`：`NewSyncer(gov, SyncOptions{Debounce 1s, MaxDelay 5s, RetryInterval 5s, SnapshotDir, OnEvent})`；`Add(service, d, target)`（服务须已注册；Run 前后均可）、`Remove`、`Run(ctx)`（阻塞，同时只能一个）、`Status()`。
+  - 每个服务收到的第一份列表立即提交，之后防抖（持续变化时至少每 MaxDelay 提交一次）；骤降保护由 govern 负责；只有可信的列表（非空、没有触发保留）才写快照。
+  - Watch 出错或通道关闭 → `discovery_error` 事件，RetryInterval 后重新 Watch。
+  - 快照：列表生效后写 `<SnapshotDir>/<url.PathEscape(service)>.json`（tmp + rename，空列表不写）；`Add` 时服务没有实例则用快照初始化（`discovery_snapshot_loaded`）。
+- 事件：`discovery_update / discovery_error / discovery_snapshot_loaded`（`govern.Event`）。
 
 ---
 
@@ -286,7 +307,21 @@ path = "/v1/asr"
 idle_timeout = "30s"
 ```
 
-### 4.5 主要默认值
+### 4.5 服务发现
+
+```go
+hc := httpc.New(httpc.Options{})
+syncer := discovery.NewSyncer(hc.Governor(), discovery.SyncOptions{SnapshotDir: "/var/lib/app/discovery"})
+// 代码方式：DynamicInstances 允许初始为空
+hc.Register(httpc.ServiceConfig{Name: "geo", DynamicInstances: true})
+syncer.Add("geo", discovery.DNS(30*time.Second), "geo.internal:8080")
+// 自研注册中心：只需一个查询函数
+syncer.Add("asr", discovery.Poll(10*time.Second, queryNacos, nil), "public/asr")
+// TOML 方式：discovery = "dns://geo.internal:8080"，注册时 config.Targets{HTTP: hc, Syncer: syncer}
+go syncer.Run(ctx)
+```
+
+### 4.6 主要默认值
 
 | 配置 | 默认 | 关闭方式 |
 |---|---|---|
@@ -300,6 +335,8 @@ idle_timeout = "30s"
 | httpc.Retry | MaxAttempts 2；502/503/504；Backoff 10~200ms | `MaxAttempts: 1` |
 | httpc.Degrade | nil（默认触发条件，无服务级兜底）；缓存 1024 条 | 关闭 degrade 开关 |
 | httpc 其它 | Scheme http，权重 100，MaxResponseBytes 32MB，失败 ≥500，Codec JSON | — |
+| InstanceUpdate | 新增立即生效（慢启动）；骤降（< 基准 50%）或空列表时消失的实例保留，各自 60s 后删除，空列表不计时；MinInstances 1；Tombstone 5m | 各项设负数；`AllowEmpty`；`SkipWarmup` |
+| discovery.Syncer | Debounce 1s，MaxDelay 5s，RetryInterval 5s；DNS 30s，File 5s，Poll 10s | Debounce < 0 |
 | ws.Dial | 握手 3s，MaxAttempts 2，退避 50ms~1s，重试 429/502/503/504 | `MaxAttempts: 1` |
 | ws 会话 | MaxMessageSize 1MB，写超时 5s，心跳 15s / 5s，CloseTimeout 3s，MaxReconnects 3 | 心跳 Interval < 0 |
 | router | MaxAttempts 2，Weight 1，Priority 0；ForwardASR MaxReplayBytes 1MB | — |
@@ -318,21 +355,22 @@ gofmt -l .                 # 必须无输出
 go vet ./...
 go test -count=1 ./...     # 全部测试约 7s
 go test -count=10 ./ws ./router   # 修改并发 / 时序逻辑后检查稳定性
-go test -cover ./...       # govern ~84%，httpc ~89%，ws ~87%，provider ~91%，router ~89%，config ~92%
+go test -cover ./...       # govern ~87%，discovery ~89%，httpc ~89%，ws ~87%，provider ~91%，router ~89%，config ~92%
 go run ./examples/full     # 全策略自校验（101 项，失败退出码 1）
 go run ./examples/router   # 三层架构端到端（9 项）
-go run ./examples/config   # 从目录加载 TOML 并注册
+go run ./examples/config   # 从目录加载 TOML 并注册（含 geo-svc 的 DNS 服务发现）
 ```
 
 首次构建需下载 `github.com/coder/websocket`、`github.com/BurntSushi/toml`。`-race` 需要 cgo + gcc，当前机器没有 gcc，有条件时应补跑。
 
 ### 5.2 代码约定
 
-- **依赖方向**：`router → provider → httpc / ws → govern`；`config` 位于 httpc / ws 之上，只负责「TOML → 配置 → 注册」，不得被 SDK 包导入。govern 不得导入任何协议包；httpc 与 ws 互不导入；第三方依赖只允许出现在 ws、config（以及未来的协议 / 工具子包）。
+- **依赖方向**：`router → provider → httpc / ws → govern`；`discovery → govern`（不得导入协议包）；`config` 位于 httpc / ws 之上，只负责「TOML → 配置 → 注册」，不得被 SDK 包导入。govern 不得导入任何协议包；httpc 与 ws 互不导入；第三方依赖只允许出现在 ws、config（以及未来的协议 / 工具子包）。
 - 新增配置项时同步支持 TOML：在 `config/spec.go` 加字段（`toml` 标签用 snake_case，时长用 `*Duration`），在 `config/config.go` 的 build 中映射，并更新 `examples/config/template.toml.example`：**每个配置项（含注释掉的示例）都必须有注释**，写明含义、默认值、单位 / 可选值、与其它项的关系。`TestExampleFilesAreValid` 校验模板可加载；`TestTemplateFullyCommentedAndValid` 校验每个配置项都有注释，且把注释掉的示例全部取消注释后仍是合法配置。
 - 协议包只能通过 govern 的公开 API（`Service.Acquire` / `Lease` / `Endpoint` / `Enabled` / `ManualDegraded` / `Scheme` / `RegisterFeature` / `RegisterStats` / `Health`）使用治理能力；需要新能力时先扩展 govern 的公开 API，不要开后门。
 - 新增治理能力：在 govern 的 `switches` / `BuiltinFeatures` / `featureOn` / `featureConfigured` / `SetFeature` 中处理，并在 `admit` 或调用开始时只读取一次开关。协议特有的能力用 `RegisterFeature` 注册为扩展能力。
 - 新增 govern 配置项：在 `govern/config.go` 的 `normalize()` 填默认值；若 HTTP 用户需要，在 `httpc.ServiceConfig` 增加同名字段并在 `core()` 中映射；在 `httpc/alias.go` 补别名；在 config 包支持 TOML；同步更新本文件 4.5 与 README。
+- 实例列表只能经 `cluster.setInstances / applyLocked` 修改（copy-on-write 替换 `mem`），遍历实例用 `cluster.all()`；保留实例的定时器用代数 `retGen` 防止过期回调生效；`reported`（最近推送）+ `retain` 合并后经 `applyLocked` 生效。
 - 治理时间一律用 `monoNow()`；事件在释放锁后发送；锁顺序 `cluster.mu → instanceBreaker.mu`；`ManualOffInfo` 写入后不可修改。
 - 每个 Lease 必须且只能以 `Complete` / `Done` / `Cancel` 之一结束；每个 Endpoint 必须 `Release`。httpc 流式资源只能通过 `streamBody.onClose` 移交；丢弃 Response 的路径先 `resp.Close()`；`Response.clone()` 必须清空 Stream。ws 的资源只能在 `finish` 中释放。
 - provider 适配器负责把厂商错误码映射为 `provider.Failover / Fatal`；router 不解析任何协议细节。
@@ -343,12 +381,15 @@ go run ./examples/config   # 从目录加载 TOML 并注册
 - `httpc/`：基于 `httptest` 的集成测试（`client_test.go` 中的 `backend` / `deadAddr` / `newTestClient`，默认关闭慢启动）。覆盖治理、超时、重试、降级、流式、编解码、接口式调用、拦截器、FailureIf / RetryIf / DegradeIf、自定义限流、开关、Admin。
 - `ws/`：用 `websocket.Accept` 搭建可控下游。统计会话分布时以客户端 `conn.Instance()` 为准（服务端计数在 Accept 之后才递增，与 Dial 返回存在竞态）。
 - `config/`：`config_test.go`（完整字段映射、协议判定、各类错误、Customize、端到端、示例与模板始终有效）、`registry_test.go`（全部命名引用、未注册名字的报错、互斥与自引用、JSON 字段提取、规则判定、路径过滤、端到端：failure_rules 触发熔断 / retry.rules 换实例 / fallback_service 降级 / ws before_dial + fallback_service、目标校验与循环检测）。
+- `govern/instances_test.go`：增量合并保留状态、墓碑与权重、缩容保护延迟确认 / 抖动恢复 / 蓝绿 / 空列表 / min_instances、单实例快速生效、最新列表替换并重新计时、MaxHold、并发 Pick、Admin 接口。
+- `discovery/`：fake Discovery（可推送 / 关闭 / 失败）覆盖首次立即提交、防抖与 MaxDelay、缩容暂缓、Watch 重试、快照写入与启动加载、运行中 Add / Remove；File / DNS / Poll；`config/discovery_test.go` 覆盖 TOML 映射、错误、注册前校验与端到端。
 - `provider/`：Classify 全分支、ServiceHealth。`router/`：内存中的 fake 供应商，覆盖排序、切换、提交点、整体截止时间、ASR 重放与上限、TTS。
 - 涉及时间的测试留足余量（几十毫秒级时长，断言阈值放宽到数百毫秒）。
 
 ### 5.4 已知限制 / 后续可扩展
 
 - 无一致性哈希均衡器（可基于 `CallInfo.HashKey` 实现 `Balancer`）；无主动健康检查。
+- 内置服务发现只有 DNS / File / Poll；Nacos / Consul / etcd 等由业务实现 `Discovery`（或 `QueryFunc`），不引入其 SDK 依赖。保留实例的流量不降权（依赖熔断隔离真正下线的实例）。
 - 运行时不能修改治理参数（只能开关）；需要 `Unregister` + `Register`（丢失统计）。
 - 限流均为进程内计数，全局限流用 `Limiter` 接入外部服务。
 - httpc 非流式响应全量读入内存；流式响应中途断流不计入实例熔断。

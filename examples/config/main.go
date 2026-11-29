@@ -12,8 +12,10 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ai-12345678/servclient/config"
+	"github.com/ai-12345678/servclient/discovery"
 	"github.com/ai-12345678/servclient/httpc"
 	"github.com/ai-12345678/servclient/ws"
 )
@@ -28,8 +30,15 @@ func main() {
 	hc := httpc.New(httpc.Options{})
 	defer hc.Close()
 	wc := ws.New(hc.Governor(), ws.Options{})
+	// 配置了 discovery 的服务（geo-svc.toml）由 Syncer 同步实例列表
+	syncer := discovery.NewSyncer(hc.Governor(), discovery.SyncOptions{
+		SnapshotDir: os.TempDir() + "/servclient-discovery", // 注册中心不可用时用上次的列表启动
+		OnEvent:     func(e httpc.Event) { log.Println("discovery:", e.Service, e.Type, e.Detail) },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	svcs, err := config.LoadAndRegister(*dir, config.Targets{HTTP: hc, WS: wc}, config.Options{
+	svcs, err := config.LoadAndRegister(*dir, config.Targets{HTTP: hc, WS: wc, Syncer: syncer}, config.Options{
 		ExpandEnv: true,
 		// TOML 无法表达的能力用代码补充，例如给 user-svc 加一个降级回调
 		Customize: func(s *config.Service) error {
@@ -44,6 +53,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	go syncer.Run(ctx)
+	time.Sleep(200 * time.Millisecond) // 演示：等待首次服务发现结果
 
 	gov := hc.Governor()
 	for _, s := range svcs {

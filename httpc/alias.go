@@ -13,6 +13,10 @@ type (
 	InstanceBreakerConfig = govern.InstanceBreakerConfig
 	ServiceBreakerConfig  = govern.ServiceBreakerConfig
 	ProtectionConfig      = govern.ProtectionConfig
+	InstanceUpdateConfig  = govern.InstanceUpdateConfig
+	UpdateResult          = govern.UpdateResult
+	RetainedInstances     = govern.RetainedInstances
+	RetainedInstance      = govern.RetainedInstance
 
 	Balancer           = govern.Balancer
 	RetryAwareBalancer = govern.RetryAwareBalancer
@@ -96,6 +100,8 @@ const (
 	EventBreakerStateChange = govern.EventBreakerStateChange
 	EventDegradeSwitch      = govern.EventDegradeSwitch
 	EventFeatureSwitch      = govern.EventFeatureSwitch
+	EventInstancesUpdated   = govern.EventInstancesUpdated
+	EventInstancesRetained  = govern.EventInstancesRetained
 )
 
 // AllFeatures httpc 服务可开关的全部能力：govern 内置能力 + httpc 的 stale_cache。

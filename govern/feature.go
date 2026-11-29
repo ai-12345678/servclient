@@ -166,7 +166,7 @@ func (s *Service) knownFeature(f Feature) bool {
 func (s *Service) featureOn(f Feature) bool {
 	switch f {
 	case FeatureInstanceBreaker:
-		for _, ins := range s.cluster.instances {
+		for _, ins := range s.cluster.all() {
 			if ins.breakerOn.Load() {
 				return true
 			}

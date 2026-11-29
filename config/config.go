@@ -25,6 +25,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/ai-12345678/servclient/discovery"
 	"github.com/ai-12345678/servclient/govern"
 	"github.com/ai-12345678/servclient/httpc"
 	"github.com/ai-12345678/servclient/ws"
@@ -45,6 +46,11 @@ type Service struct {
 	// HTTPFallbackService / WSFallbackService 来自 fallback_service，注册时解析为转发到目标服务的降级回调。
 	HTTPFallbackService string
 	WSFallbackService   string
+
+	// Discovery 来自 discovery = "name://target"：注册后加入 Targets.Syncer 同步实例列表。
+	Discovery       discovery.Discovery
+	DiscoveryURL    string // 原始配置，如 "dns://asr.internal:443"
+	DiscoveryTarget string // "://" 之后的部分
 }
 
 // Options 加载选项。
@@ -63,6 +69,8 @@ type Targets struct {
 	Governor *govern.Governor
 	HTTP     *httpc.Client
 	WS       *ws.Client
+	// Syncer 配置了 discovery 的服务注册后加入该 Syncer（需与客户端共用同一个 Governor，并由调用方 Run）。
+	Syncer *discovery.Syncer
 }
 
 // LoadDir 加载目录下全部 *.toml（不递归，按文件名排序），一个文件一个服务；服务名不能重复。
@@ -159,6 +167,16 @@ func Register(svcs []*Service, t Targets) error {
 		if t.HTTP != nil && t.HTTP.Governor() != gov || t.WS != nil && t.WS.Governor() != gov {
 			return errors.New("config: Targets.HTTP / WS must share the same Governor")
 		}
+		if s.Discovery != nil {
+			switch {
+			case t.Syncer == nil:
+				return fmt.Errorf("config %s: service %q sets discovery but Targets.Syncer is nil", s.File, s.Name)
+			case t.Syncer.Governor() != gov:
+				return errors.New("config: Targets.Syncer must use the same Governor as the clients")
+			case t.Syncer.Has(s.Name):
+				return fmt.Errorf("config %s: service %q is already added to the syncer", s.File, s.Name)
+			}
+		}
 	}
 	for _, s := range svcs {
 		if s.HTTP != nil {
@@ -191,6 +209,13 @@ func Register(svcs []*Service, t Targets) error {
 				}
 			}
 			if err := t.WS.Register(w); err != nil {
+				return fmt.Errorf("config %s: %w", s.File, err)
+			}
+		}
+	}
+	for _, s := range svcs {
+		if s.Discovery != nil {
+			if err := t.Syncer.Add(s.Name, s.Discovery, s.DiscoveryTarget); err != nil {
 				return fmt.Errorf("config %s: %w", s.File, err)
 			}
 		}
@@ -266,6 +291,7 @@ func registeredWS(c *ws.Client, name string) bool {
 // mergeCore 用 Core 覆盖 HTTP 配置中的治理字段（治理配置只有一个来源）。
 func mergeCore(h *httpc.ServiceConfig, c govern.ServiceConfig) {
 	h.Name, h.Scheme, h.Instances, h.Balancer = c.Name, c.Scheme, c.Instances, c.Balancer
+	h.DynamicInstances, h.InstanceUpdate = c.DynamicInstances, c.InstanceUpdate
 	h.RateLimit, h.InstanceBreaker, h.ServiceBreaker, h.Protection = c.RateLimit, c.InstanceBreaker, c.ServiceBreaker, c.Protection
 	h.Retry.BudgetRatio, h.Retry.BudgetBurst = c.RetryBudget.Ratio, c.RetryBudget.Burst
 }
@@ -300,10 +326,29 @@ func (f *fileSpec) build(defaultName string, reg *Registry) (*Service, error) {
 	if name == "" {
 		return nil, errors.New("service name is required")
 	}
-	if len(f.Instances) == 0 {
-		return nil, errors.New("at least one [[instances]] is required")
+	core := govern.ServiceConfig{Name: name, Scheme: f.Scheme, DynamicInstances: f.DynamicInstances || f.Discovery != ""}
+	if len(f.Instances) == 0 && !core.DynamicInstances {
+		return nil, errors.New("at least one [[instances]] is required (or set discovery / dynamic_instances = true)")
 	}
-	core := govern.ServiceConfig{Name: name, Scheme: f.Scheme}
+	var disc discovery.Discovery
+	var discTarget string
+	if f.Discovery != "" {
+		scheme, target, ok := strings.Cut(f.Discovery, "://")
+		if !ok || scheme == "" || target == "" {
+			return nil, fmt.Errorf("discovery %q: expected \"name://target\" (e.g. \"dns://host:443\")", f.Discovery)
+		}
+		d, err := lookup(reg, reg.discoveries, "discovery", scheme)
+		if err != nil {
+			return nil, err
+		}
+		disc, discTarget = d, target
+	}
+	if u := f.InstanceUpdate; u != nil {
+		core.InstanceUpdate = govern.InstanceUpdateConfig{
+			MaxShrinkRatio: u.MaxShrinkRatio, ShrinkConfirm: u.ShrinkConfirm.value(),
+			MinInstances: u.MinInstances, AllowEmpty: u.AllowEmpty, Tombstone: u.Tombstone.value(), SkipWarmup: u.SkipWarmup,
+		}
+	}
 	for i, in := range f.Instances {
 		if in.Addr == "" {
 			return nil, fmt.Errorf("instances[%d]: addr is required", i)
@@ -344,7 +389,7 @@ func (f *fileSpec) build(defaultName string, reg *Registry) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{Name: name, Core: core}
+	s := &Service{Name: name, Core: core, Discovery: disc, DiscoveryURL: f.Discovery, DiscoveryTarget: discTarget}
 	if useHTTP {
 		if s.HTTP, err = f.HTTP.build(name, reg); err != nil {
 			return nil, fmt.Errorf("[http]: %w", err)

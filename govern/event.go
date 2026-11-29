@@ -15,6 +15,8 @@ const (
 	EventPanicModeOff       EventType = "panic_mode_off"       //
 	EventBreakerStateChange EventType = "breaker_state_change" // 服务级熔断状态变化
 	EventDegradeSwitch      EventType = "degrade_switch"       // 手动降级开关变化
+	EventInstancesUpdated   EventType = "instances_updated"    // 动态实例列表已生效（新增 / 移除 / 更新）
+	EventInstancesRetained  EventType = "instances_retained"   // 列表可疑（骤降 / 空列表），消失的实例暂时保留
 	EventFeatureSwitch      EventType = "feature_switch"       // 治理能力运行时开关变化（SetFeature）
 )
 

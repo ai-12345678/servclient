@@ -340,7 +340,7 @@ interval = "-1s"
 func TestExampleFilesAreValid(t *testing.T) {
 	t.Setenv("USER_SVC_HOST", "127.0.0.1")
 	svcs, err := LoadDir("../examples/config/services", Options{ExpandEnv: true})
-	if err != nil || len(svcs) != 3 {
+	if err != nil || len(svcs) != 4 {
 		t.Fatalf("example services: %v", err)
 	}
 	if _, err := LoadFile("../examples/config/template.toml.example", Options{}); err != nil {

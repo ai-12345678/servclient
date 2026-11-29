@@ -20,6 +20,9 @@ import (
 //	POST /services/{svc}/disable?tag=key:value       按标签摘除 body 同上
 //	POST /services/{svc}/enable?tag=key:value        按标签恢复
 //	POST /services/{svc}/degrade                     降级开关  body: {"on":true}
+//	POST /services/{svc}/instances                   注入全量实例列表 body: [{"addr":"10.0.0.1:80","weight":100,"tags":{"idc":"bj"}}]
+//	POST /services/{svc}/instances/retained/remove   立即删除保留中的实例（确认缩容是真实的）
+//	POST /services/{svc}/instances/retained/keep     保留中的实例不再自动删除（判断注册中心数据有误）
 //	GET  /services/{svc}/features                    治理能力开关状态
 //	POST /services/{svc}/features                    切换治理能力 body: {"rate_limit":false,"service_breaker":true}
 //
@@ -125,6 +128,38 @@ func (g *Governor) AdminHandler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "manual_degrade": *body.On})
+	})
+	mux.HandleFunc("POST /services/{svc}/instances", func(w http.ResponseWriter, r *http.Request) {
+		var list []InstanceConfig
+		if err := decodeBody(r, &list); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := c.SetInstances(r.PathValue("svc"), list)
+		if err != nil {
+			if !errors.Is(err, ErrServiceNotFound) {
+				err = badRequest(err.Error())
+			}
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+	})
+	mux.HandleFunc("POST /services/{svc}/instances/retained/remove", func(w http.ResponseWriter, r *http.Request) {
+		res, ok, err := c.RemoveRetainedInstances(r.PathValue("svc"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "result": res})
+	})
+	mux.HandleFunc("POST /services/{svc}/instances/retained/keep", func(w http.ResponseWriter, r *http.Request) {
+		ok, err := c.KeepRetainedInstances(r.PathValue("svc"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
 	})
 	mux.HandleFunc("GET /services/{svc}/features", func(w http.ResponseWriter, r *http.Request) {
 		fs, err := c.Features(r.PathValue("svc"))

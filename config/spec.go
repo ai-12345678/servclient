@@ -31,7 +31,14 @@ type fileSpec struct {
 	Scheme    string   `toml:"scheme"`    // http / https，默认 http
 	Protocols []string `toml:"protocols"` // http / ws；不写时：有 [ws] 段则启用 ws，没有 [ws] 段或有 [http] 段则启用 http
 
-	Instances       []instanceSpec       `toml:"instances"`
+	Instances []instanceSpec `toml:"instances"`
+	// Discovery 服务发现地址 "名字://target"（如 "dns://asr.internal:443"、"file:///etc/app/asr.json"），
+	// 名字在 Registry 中查找（内置 dns / file）。设置后 [[instances]] 可省略（作为初始列表），需要 Targets.Syncer。
+	Discovery string `toml:"discovery"`
+	// DynamicInstances 允许 [[instances]] 为空（实例由代码 SetInstances / 服务发现注入）；设置 discovery 时自动为 true。
+	DynamicInstances bool                `toml:"dynamic_instances"`
+	InstanceUpdate   *instanceUpdateSpec `toml:"instance_update"`
+
 	Balancer        *balancerSpec        `toml:"balancer"`
 	RateLimit       *rateLimitSpec       `toml:"rate_limit"`
 	InstanceBreaker *instanceBreakerSpec `toml:"instance_breaker"`
@@ -114,6 +121,15 @@ type protectionSpec struct {
 	PanicThreshold    float64   `toml:"panic_threshold"`
 	Warmup            *Duration `toml:"warmup"`
 	DefaultDisableTTL *Duration `toml:"default_disable_ttl"`
+}
+
+type instanceUpdateSpec struct {
+	MaxShrinkRatio float64   `toml:"max_shrink_ratio"`
+	ShrinkConfirm  *Duration `toml:"shrink_confirm"`
+	MinInstances   int       `toml:"min_instances"`
+	AllowEmpty     bool      `toml:"allow_empty"`
+	Tombstone      *Duration `toml:"tombstone"`
+	SkipWarmup     bool      `toml:"skip_warmup"`
 }
 
 type retryBudgetSpec struct {

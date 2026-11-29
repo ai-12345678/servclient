@@ -293,6 +293,48 @@ func (g *Governor) SetDegrade(service string, on bool) error {
 }
 
 // ---------------------------------------------------------------------------
+// 动态实例列表（外部注入 / 服务发现）
+// ---------------------------------------------------------------------------
+
+// SetInstances 用新的全量实例列表更新服务（注册中心推送、外部注入）。
+//
+//   - 按地址增量合并：已存在的实例保留熔断、人工摘除、统计状态；新增实例按 Warmup 慢启动；
+//     消失的实例不再分配新请求，在途请求自然结束，并在 Tombstone 时长内保留状态以便重新出现时恢复。
+//   - 权重只在与上次配置值不同时才覆盖，人工调整（SetInstanceWeight）不会被相同的推送冲掉。
+//   - 只保护「删除」：新增实例、权重 / 标签变化总是立即生效（滚动 / 蓝绿发布时新实例立即接流量）。
+//   - 推送的列表相对基准（最近一次正常列表的实例数）可疑时（空列表、净减少超过 MaxShrinkRatio、低于 MinInstances），
+//     消失的实例暂时保留并继续参与负载均衡：每个实例从消失起计时，ShrinkConfirm 后删除（后续推送不重新计时）；
+//     列表恢复正常时立即删除；空列表不计时，需人工确认。可用 RemoveRetainedInstances / KeepRetainedInstances 人工处理。
+func (g *Governor) SetInstances(service string, instances []InstanceConfig) (UpdateResult, error) {
+	s, err := g.Service(service)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	return s.cluster.setInstances(instances)
+}
+
+// RemoveRetainedInstances 人工确认：立即删除全部保留中的实例（确认注册中心的缩容是真实的），
+// 并以当前推送列表的规模作为新的基准。没有保留实例时返回 false。
+func (g *Governor) RemoveRetainedInstances(service string) (UpdateResult, bool, error) {
+	s, err := g.Service(service)
+	if err != nil {
+		return UpdateResult{}, false, err
+	}
+	res, ok := s.cluster.removeRetained()
+	return res, ok, nil
+}
+
+// KeepRetainedInstances 人工保留：保留中的实例不再自动删除（判断注册中心数据有误），
+// 直到下一次正常的列表更新。没有保留实例时返回 false。
+func (g *Governor) KeepRetainedInstances(service string) (bool, error) {
+	s, err := g.Service(service)
+	if err != nil {
+		return false, err
+	}
+	return s.cluster.keepRetained(), nil
+}
+
+// ---------------------------------------------------------------------------
 // 健康与统计
 // ---------------------------------------------------------------------------
 
@@ -323,7 +365,7 @@ func (g *Governor) Health(service string) (Health, error) {
 func (s *Service) Health() Health {
 	snap := s.cluster.current(monoNow())
 	return Health{
-		Total:         len(s.cluster.instances),
+		Total:         len(s.cluster.all()),
 		Available:     len(snap.available),
 		PanicMode:     snap.panic,
 		BreakerOpen:   s.sw.serviceBreaker.Load() && s.breaker.currentState() == BreakerOpen,
@@ -348,6 +390,10 @@ type ServiceStats struct {
 	Features         map[Feature]bool `json:"features"` // 各治理能力的运行时开关
 	Instances        []InstanceStats  `json:"instances"`
 	Extensions       map[string]any   `json:"extensions,omitempty"` // 协议客户端的统计（如 http、ws）
+	// InstancesUpdatedAt 最近一次动态更新实例列表的时间（SetInstances / discovery），静态配置为空。
+	InstancesUpdatedAt *time.Time `json:"instances_updated_at,omitempty"`
+	// RetainedInstances 注册中心列表骤降 / 为空时，已消失但暂时保留的实例。
+	RetainedInstances *RetainedInstances `json:"retained_instances,omitempty"`
 }
 
 // InstanceStats 实例级统计快照。
@@ -409,11 +455,18 @@ func (s *Service) Stats() ServiceStats {
 		st.ConcurrencyLimit = s.conc.limit()
 		st.Inflight = s.conc.inflight()
 	}
-	for _, ins := range s.cluster.instances {
+	st.RetainedInstances = s.cluster.retainedInfo()
+	s.cluster.mu.Lock()
+	if !s.cluster.updatedAt.IsZero() {
+		t := s.cluster.updatedAt
+		st.InstancesUpdatedAt = &t
+	}
+	s.cluster.mu.Unlock()
+	for _, ins := range s.cluster.all() {
 		is := InstanceStats{
 			Addr:            ins.addr,
 			State:           ins.state(now),
-			Tags:            ins.tags,
+			Tags:            ins.Tags(),
 			Weight:          ins.weight.Load(),
 			EffectiveWeight: ins.effectiveWeight(now),
 			Inflight:        ins.inflight.Load(),

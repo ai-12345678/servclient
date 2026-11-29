@@ -18,6 +18,10 @@ type ServiceConfig struct {
 	Name      string
 	Scheme    string // 默认 "http"
 	Instances []InstanceConfig
+	// DynamicInstances 为 true 时实例由 Governor.SetInstances / discovery 动态提供，允许 Instances 初始为空。
+	DynamicInstances bool
+	// InstanceUpdate 动态更新实例列表时的保护参数（骤降 / 推空保护、墓碑、新实例慢启动）。
+	InstanceUpdate InstanceUpdateConfig
 
 	// Balancer 负载均衡器，默认 NewP2C()。
 	Balancer Balancer
@@ -107,15 +111,17 @@ type DegradeConfig struct {
 // core 提取治理部分，注册到 Governor。
 func (c ServiceConfig) core() govern.ServiceConfig {
 	return govern.ServiceConfig{
-		Name:            c.Name,
-		Scheme:          c.Scheme,
-		Instances:       c.Instances,
-		Balancer:        c.Balancer,
-		RateLimit:       c.RateLimit,
-		InstanceBreaker: c.InstanceBreaker,
-		ServiceBreaker:  c.ServiceBreaker,
-		Protection:      c.Protection,
-		RetryBudget:     govern.RetryBudgetConfig{Ratio: c.Retry.BudgetRatio, Burst: c.Retry.BudgetBurst},
+		Name:             c.Name,
+		Scheme:           c.Scheme,
+		Instances:        c.Instances,
+		DynamicInstances: c.DynamicInstances,
+		InstanceUpdate:   c.InstanceUpdate,
+		Balancer:         c.Balancer,
+		RateLimit:        c.RateLimit,
+		InstanceBreaker:  c.InstanceBreaker,
+		ServiceBreaker:   c.ServiceBreaker,
+		Protection:       c.Protection,
+		RetryBudget:      govern.RetryBudgetConfig{Ratio: c.Retry.BudgetRatio, Burst: c.Retry.BudgetBurst},
 	}
 }
 

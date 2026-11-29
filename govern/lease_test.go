@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -12,10 +14,15 @@ func floatBits(f float64) uint64 { return math.Float64bits(f) }
 
 var bg = context.Background()
 
-func newTestService(t *testing.T, cfg ServiceConfig) (*Governor, *Service, *[]Event) {
+func newTestService(t *testing.T, cfg ServiceConfig) (*Governor, *Service, func() []Event) {
 	t.Helper()
-	events := &[]Event{}
-	g := New(Options{OnEvent: func(e Event) { *events = append(*events, e) }})
+	var eventsMu sync.Mutex
+	var events []Event
+	g := New(Options{OnEvent: func(e Event) {
+		eventsMu.Lock()
+		events = append(events, e)
+		eventsMu.Unlock()
+	}})
 	if cfg.Name == "" {
 		cfg.Name = "svc"
 	}
@@ -32,7 +39,11 @@ func newTestService(t *testing.T, cfg ServiceConfig) (*Governor, *Service, *[]Ev
 	if err != nil {
 		t.Fatal(err)
 	}
-	return g, s, events
+	return g, s, func() []Event {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return slices.Clone(events)
+	}
 }
 
 func TestLeaseLifecycleAndAccounting(t *testing.T) {
@@ -190,7 +201,7 @@ func TestGovernorManualOpsHealthAndEvents(t *testing.T) {
 	}
 	g.SetDegrade("svc", false)
 	types := map[EventType]bool{}
-	for _, e := range *events {
+	for _, e := range events() {
 		types[e.Type] = true
 	}
 	for _, want := range []EventType{EventInstanceDisabled, EventInstanceEnabled, EventWeightChanged, EventDegradeSwitch} {

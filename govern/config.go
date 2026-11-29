@@ -16,6 +16,11 @@ type ServiceConfig struct {
 	Name      string
 	Scheme    string // 默认 "http"；ws 包据此推导 ws / wss
 	Instances []InstanceConfig
+	// DynamicInstances 为 true 时实例由 Governor.SetInstances / discovery 动态提供，允许 Instances 初始为空
+	// （此时调用返回 ErrNoAvailableInstance，直到注入实例）。
+	DynamicInstances bool
+	// InstanceUpdate 动态更新实例列表时的保护参数（SetInstances）。
+	InstanceUpdate InstanceUpdateConfig
 
 	// Balancer 负载均衡器，默认 NewP2C()。
 	Balancer Balancer
@@ -96,6 +101,27 @@ type ProtectionConfig struct {
 	DefaultDisableTTL time.Duration
 }
 
+// InstanceUpdateConfig 动态更新实例列表（SetInstances）的保护参数。
+// 防的不是「变化频繁」，而是注册中心故障导致的大面积误删。只保护「删除」：新增与更新总是立即生效；
+// 推送的列表相对基准骤降 / 为空时，消失的实例暂时保留（继续参与负载均衡，故障实例由熔断隔离），
+// 每个实例保留 ShrinkConfirm 后删除；列表恢复正常时立即删除；空列表期间不删除任何实例。
+type InstanceUpdateConfig struct {
+	// MaxShrinkRatio 骤降阈值：推送列表的数量 < 基准 × (1 - MaxShrinkRatio) 视为可疑；
+	// 基准是最近一次正常列表的实例数（不是当前含保留实例的数量）。按数量计算，与地址是否变化无关。默认 0.5，负数关闭。
+	MaxShrinkRatio float64
+	// ShrinkConfirm 列表可疑时，消失的实例最多保留多久（每个实例从消失起计时，后续推送不重新计时；
+	// 期间列表恢复正常则立即删除），默认 60s。
+	ShrinkConfirm time.Duration
+	// MinInstances 实例数减少到低于该值时视为可疑，默认 1；负数关闭。
+	MinInstances int
+	// AllowEmpty 为 true 时空列表也按 ShrinkConfirm 计时删除；默认 false：空列表期间不删除任何实例（只能人工确认）。
+	AllowEmpty bool
+	// Tombstone 实例消失后保留其状态（熔断、人工摘除、统计）的时长，期间重新出现即恢复原状态，默认 5m；负数关闭。
+	Tombstone time.Duration
+	// SkipWarmup 为 true 时新增实例不走慢启动；默认 false：新增实例按 Protection.Warmup 慢启动。
+	SkipWarmup bool
+}
+
 // RetryBudgetConfig 重试预算（服务级，所有协议共享）：每个逻辑调用存入 Ratio 个令牌，
 // 每次重试 / backup / 重连消耗 1 个，防止下游故障时重试放大流量。
 type RetryBudgetConfig struct {
@@ -108,28 +134,28 @@ func (c ServiceConfig) normalize() (ServiceConfig, error) {
 	if c.Name == "" {
 		return c, errors.New("govern: service name is required")
 	}
-	if len(c.Instances) == 0 {
-		return c, fmt.Errorf("govern: service %q has no instances", c.Name)
+	if len(c.Instances) == 0 && !c.DynamicInstances {
+		return c, fmt.Errorf("govern: service %q has no instances (set DynamicInstances to inject them later)", c.Name)
 	}
-	seen := make(map[string]bool, len(c.Instances))
-	insts := make([]InstanceConfig, len(c.Instances))
-	for i, in := range c.Instances {
-		if in.Addr == "" {
-			return c, fmt.Errorf("govern: service %q: instance %d has empty addr", c.Name, i)
-		}
-		if seen[in.Addr] {
-			return c, fmt.Errorf("govern: service %q: duplicate instance %s", c.Name, in.Addr)
-		}
-		seen[in.Addr] = true
-		if in.Weight < 0 {
-			return c, fmt.Errorf("govern: service %q: instance %s has negative weight", c.Name, in.Addr)
-		}
-		if in.Weight == 0 {
-			in.Weight = DefaultWeight
-		}
-		insts[i] = in
+	insts, err := normalizeInstances(c.Name, c.Instances)
+	if err != nil {
+		return c, err
 	}
 	c.Instances = insts
+
+	u := &c.InstanceUpdate
+	if u.MaxShrinkRatio == 0 {
+		u.MaxShrinkRatio = 0.5
+	}
+	if u.ShrinkConfirm <= 0 {
+		u.ShrinkConfirm = 60 * time.Second
+	}
+	if u.MinInstances == 0 {
+		u.MinInstances = 1
+	}
+	if u.Tombstone == 0 {
+		u.Tombstone = 5 * time.Minute
+	}
 
 	if c.Scheme == "" {
 		c.Scheme = "http"
@@ -223,6 +249,29 @@ func (c ServiceConfig) normalize() (ServiceConfig, error) {
 		rb.Burst = 20
 	}
 	return c, nil
+}
+
+// normalizeInstances 校验实例列表（地址非空、不重复、权重非负）并填充默认权重。
+func normalizeInstances(service string, in []InstanceConfig) ([]InstanceConfig, error) {
+	seen := make(map[string]bool, len(in))
+	out := make([]InstanceConfig, len(in))
+	for i, x := range in {
+		if x.Addr == "" {
+			return nil, fmt.Errorf("govern: service %q: instance %d has empty addr", service, i)
+		}
+		if seen[x.Addr] {
+			return nil, fmt.Errorf("govern: service %q: duplicate instance %s", service, x.Addr)
+		}
+		seen[x.Addr] = true
+		if x.Weight < 0 {
+			return nil, fmt.Errorf("govern: service %q: instance %s has negative weight", service, x.Addr)
+		}
+		if x.Weight == 0 {
+			x.Weight = DefaultWeight
+		}
+		out[i] = x
+	}
+	return out, nil
 }
 
 func serviceBreakerDefaults(sb ServiceBreakerConfig) ServiceBreakerConfig {

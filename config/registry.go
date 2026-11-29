@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-12345678/servclient/discovery"
 	"github.com/ai-12345678/servclient/govern"
 	"github.com/ai-12345678/servclient/httpc"
 	"github.com/ai-12345678/servclient/ws"
@@ -37,6 +38,7 @@ type Registry struct {
 	balancers    map[string]func() govern.Balancer
 	beforeDials  map[string]BeforeDialFunc
 	wsFallbacks  map[string]ws.FallbackFunc
+	discoveries  map[string]discovery.Discovery
 }
 
 // BeforeDialFunc ws 握手前回调（与 ws.Config.BeforeDial 相同）。
@@ -53,6 +55,10 @@ func NewRegistry() *Registry {
 		interceptors: map[string]httpc.Interceptor{}, backoffs: map[string]func(int, *httpc.Response, error) time.Duration{},
 		codecs: map[string]httpc.Codec{}, limiters: map[string]func() govern.Limiter{}, balancers: map[string]func() govern.Balancer{},
 		beforeDials: map[string]BeforeDialFunc{}, wsFallbacks: map[string]ws.FallbackFunc{},
+		discoveries: map[string]discovery.Discovery{
+			"dns":  discovery.DNS(30 * time.Second),
+			"file": discovery.File(5 * time.Second),
+		},
 	}
 }
 
@@ -115,6 +121,12 @@ func (r *Registry) BeforeDial(name string, fn BeforeDialFunc) *Registry {
 // WSFallback ws 降级回调，TOML：[ws] fallback = "name"。
 func (r *Registry) WSFallback(name string, fn ws.FallbackFunc) *Registry {
 	return put(r, r.wsFallbacks, name, fn)
+}
+
+// Discovery 服务发现适配器，TOML：discovery = "name://target"。
+// 内置 dns（30s 解析一次）与 file（5s 检查一次）；同名注册会覆盖（如需要不同的轮询间隔）。
+func (r *Registry) Discovery(name string, d discovery.Discovery) *Registry {
+	return put(r, r.discoveries, name, d)
 }
 
 // lookup 按名字查找；找不到时列出该类可用名字。

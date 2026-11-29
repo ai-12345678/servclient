@@ -71,12 +71,13 @@ const (
 type Instance struct {
 	addr    string
 	baseURL string
-	tags    map[string]string
+	tags    atomic.Pointer[map[string]string] // 动态更新时整体替换
 	warmup  time.Duration
 	breaker *instanceBreaker // 始终存在；是否生效由 breakerOn 控制
 
 	breakerOn   atomic.Bool // 实例熔断运行时开关
 	weight      atomic.Int64
+	cfgWeight   atomic.Int64 // 最近一次配置 / 注册中心给出的权重；与之相同的更新不覆盖人工调整的权重
 	manual      atomic.Pointer[ManualOffInfo]
 	recoveredAt atomic.Int64 // 最近一次恢复的单调时间，用于慢启动
 	inflight    atomic.Int64
@@ -91,13 +92,12 @@ func newInstance(scheme string, cfg InstanceConfig, p ProtectionConfig, bc Insta
 	ins := &Instance{
 		addr:    cfg.Addr,
 		baseURL: scheme + "://" + cfg.Addr,
-		tags:    make(map[string]string, len(cfg.Tags)),
-		warmup:  max(p.Warmup, 0),
+
+		warmup: max(p.Warmup, 0),
 	}
-	for k, v := range cfg.Tags {
-		ins.tags[k] = v
-	}
+	ins.setTags(cfg.Tags)
 	ins.weight.Store(int64(cfg.Weight))
+	ins.cfgWeight.Store(int64(cfg.Weight))
 	ins.breaker = newInstanceBreaker(bc)
 	ins.breakerOn.Store(!bc.Disabled)
 	return ins
@@ -107,7 +107,35 @@ func newInstance(scheme string, cfg InstanceConfig, p ProtectionConfig, bc Insta
 func (i *Instance) Addr() string { return i.addr }
 
 // Tag 返回标签值。
-func (i *Instance) Tag(key string) string { return i.tags[key] }
+func (i *Instance) Tag(key string) string { return (*i.tags.Load())[key] }
+
+// Tags 返回标签（只读，不要修改）。
+func (i *Instance) Tags() map[string]string { return *i.tags.Load() }
+
+// config 实例当前的配置（地址、最近一次配置的权重、标签），用于保留实例时重新提交。
+func (i *Instance) config() InstanceConfig {
+	return InstanceConfig{Addr: i.addr, Weight: int(i.cfgWeight.Load()), Tags: i.Tags()}
+}
+
+func (i *Instance) setTags(tags map[string]string) {
+	m := make(map[string]string, len(tags))
+	for k, v := range tags {
+		m[k] = v
+	}
+	i.tags.Store(&m)
+}
+
+func sameTags(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
 
 // Inflight 当前在途请求数。
 func (i *Instance) Inflight() int64 { return i.inflight.Load() }

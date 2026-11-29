@@ -1,0 +1,8 @@
+# 实例来自服务发现（DNS）：不写 [[instances]]，运行时由 discovery.Syncer 同步
+discovery = "dns://localhost:9000"
+
+[instance_update]
+shrink_confirm = "30s"   # 可疑缩容保持 30s 不变才生效
+
+[http]
+timeout = "1s"
