@@ -75,6 +75,7 @@ config/      TOML 配置加载：spec.go（文件结构）、config.go（LoadDir
              registry.go（命名注册表 Registry / Default）、rules.go（声明式规则 failure_rules / retry.rules、路径过滤）
 provider/    provider.go（Provider / ASR / TTS / Base / ServiceHealth）、errors.go（Class / Error / Classify）
 router/      router.go（Router[P] / Route / Selector / Attempt / 统计 / 事件）、forward.go（ForwardASR / ForwardTTS）
+docs/        call-chain.md（HTTP 调用链路逐层说明；修改 httpc 主流程 / govern 准入顺序时同步更新）
 examples/    demo（基础演示）、full（全策略自校验，101 项）、router（三层架构端到端，9 项；adapters.go 是适配器模板）、
              config（目录加载 TOML；services/ 为示例，template.toml.example 为全部配置项的模板）
 ```
